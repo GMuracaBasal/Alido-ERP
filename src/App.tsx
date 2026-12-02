@@ -120,7 +120,8 @@ import {
   Wallet,
   Ban,
   FileX,
-  Building2
+  Building2,
+  Download
 } from 'lucide-react';
 import { 
   Chart as ChartJS, 
@@ -1965,6 +1966,7 @@ interface Venta {
   usuario: string;
   fechaCreacion: string;
   comprobante: string; // autogenerado
+  listaPrecioId?: string; // lista del cliente al CREAR la venta (histórico; no se recalcula al editar)
   editHistory?: {
     fecha: string;
     usuario: string;
@@ -12907,6 +12909,367 @@ const kgDeLineaVenta = (p: VentaProducto, productosList: Producto[]) => {
   return (p.cantidad || 0) * (prod?.pesoNetoUnidad || 0);
 };
 
+// ===================== Exportación de ventas (Excel / CSV) =====================
+// Usa solo datos en memoria. Incluye todos los estados excepto 'Eliminado'.
+
+type ExportCellKind = 'text' | 'date' | 'int' | 'num' | 'money' | 'kg' | 'pct';
+type ExportValue = string | number | Date | null;
+type ExportHojaNombre = 'Lineas' | 'Ventas' | 'Cobros';
+
+interface ExportHoja {
+  nombre: ExportHojaNombre;
+  columnas: { header: string; kind: ExportCellKind }[];
+  filas: ExportValue[][];
+}
+
+// 'yyyy-MM-dd...' -> Date en UTC (así Excel no corre la fecha un día por zona horaria)
+const isoADateUTC = (iso?: string): Date | null => {
+  const m = /^(\d{4})-(\d{2})-(\d{2})/.exec(iso || '');
+  if (!m) return null;
+  return new Date(Date.UTC(Number(m[1]), Number(m[2]) - 1, Number(m[3])));
+};
+
+const ventaEnRangoExport = (v: Venta, desde: string, hasta: string) => {
+  if ((v.estado as string) === 'Eliminado') return false;
+  const f = (v.fecha || '').slice(0, 10);
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(f)) return false;
+  return f >= desde && f <= hasta;
+};
+
+const construirExportVentas = ({
+  ventas,
+  clientes,
+  productos,
+  familias,
+  subfamilias,
+  listasPrecios,
+  puntosVenta,
+  desde,
+  hasta,
+}: {
+  ventas: Venta[];
+  clientes: Cliente[];
+  productos: Producto[];
+  familias: Familia[];
+  subfamilias: Subfamilia[];
+  listasPrecios: ListaPrecio[];
+  puntosVenta: PuntoVenta[];
+  desde: string;
+  hasta: string;
+}): { hojas: ExportHoja[]; cantVentas: number } => {
+  const clienteById = new Map((clientes || []).map((c) => [c.id, c] as const));
+  const productoById = new Map((productos || []).map((p) => [p.id, p] as const));
+  const familiaById = new Map((familias || []).map((f) => [f.id, f] as const));
+  const subfamiliaById = new Map((subfamilias || []).map((s) => [s.id, s] as const));
+  const listaById = new Map((listasPrecios || []).map((l) => [l.id, l] as const));
+  const pvById = new Map((puntosVenta || []).map((pv) => [pv.id, pv] as const));
+  const nombreLista = (id?: string) => (id ? listaById.get(id)?.nombre || id : '');
+
+  const ventasRango = (ventas || [])
+    .filter((v) => ventaEnRangoExport(v, desde, hasta))
+    .sort((a, b) => (a.fecha || '').localeCompare(b.fecha || '') || (a.comprobante || '').localeCompare(b.comprobante || ''));
+
+  const filasLineas: ExportValue[][] = [];
+  const filasVentas: ExportValue[][] = [];
+  const filasCobros: ExportValue[][] = [];
+
+  for (const v of ventasRango) {
+    const cliente = clienteById.get(v.clienteId);
+    const sucursal = cliente?.sucursales?.find((s) => s.id === v.sucursalId);
+    const pv = pvById.get(v.puntoVentaId);
+    const fechaStr = (v.fecha || '').slice(0, 10);
+    const fecha = isoADateUTC(fechaStr);
+    const anio = Number(fechaStr.slice(0, 4));
+    const mes = Number(fechaStr.slice(5, 7));
+    const periodo = fechaStr.slice(0, 7);
+    const listaVenta = nombreLista(v.listaPrecioId);
+    const listaCliente = nombreLista(cliente?.listaPrecioId);
+
+    const lineas = v.productos || [];
+    const subtotalLineas = safeRound(lineas.reduce((s, p) => s + (p.subtotal || 0), 0), 2);
+    const total = safeRound(v.total || 0, 2);
+    // Descuento general en $ = lo que separa la suma de líneas del total guardado.
+    // (Con tipo '%', descuentoGeneral guarda el porcentaje, no el monto: por eso se deriva del total.)
+    const descGeneral = safeRound(subtotalLineas - total, 2);
+
+    let descAcumulado = 0;
+    let kgVenta = 0;
+    lineas.forEach((p, idx) => {
+      const prod = productoById.get(p.productoId);
+      const sub = safeRound(p.subtotal || 0, 2);
+      const esUltima = idx === lineas.length - 1;
+      // Prorrateo proporcional al subtotal; la última línea absorbe el redondeo para que cierre con venta.total
+      const descLinea = esUltima
+        ? safeRound(descGeneral - descAcumulado, 2)
+        : safeRound(subtotalLineas !== 0 ? (descGeneral * sub) / subtotalLineas : descGeneral / lineas.length, 2);
+      descAcumulado = safeRound(descAcumulado + descLinea, 2);
+      const kg = kgDeLineaVenta(p, productos);
+      kgVenta += kg;
+
+      filasLineas.push([
+        fecha, anio, mes, periodo,
+        v.comprobante || '', v.estado || '', v.estadoCobro || '',
+        pv?.nombre || '', v.usuario || '',
+        cliente?.razonSocial || '', cliente?.cuit || '', cliente?.canal || '',
+        sucursal?.nombre || '', listaVenta, listaCliente, cliente?.condicionPago || '',
+        prod?.codigo || '', prod?.nombre || p.productoId || '',
+        (prod?.familiaId && familiaById.get(prod.familiaId)?.nombre) || '',
+        (prod?.subfamiliaId && subfamiliaById.get(prod.subfamiliaId)?.nombre) || '',
+        prod?.tipo || '', prod?.origen || '',
+        p.cantidad || 0, p.unidad || '', safeRound(kg, 3),
+        p.precioUnitario || 0, p.manualPrice ? 'Sí' : 'No', p.descuento || 0,
+        sub, descLinea, safeRound(sub - descLinea, 2),
+      ]);
+    });
+
+    filasVentas.push([
+      fecha, anio, mes, periodo,
+      v.comprobante || '', v.estado || '',
+      cliente?.razonSocial || '', sucursal?.nombre || '', pv?.nombre || '',
+      listaVenta, lineas.length, safeRound(kgVenta, 3),
+      subtotalLineas, descGeneral, total,
+      safeRound(v.totalCobrado || 0, 2), safeRound(v.saldoPendiente || 0, 2),
+      v.estadoCobro || '', v.usuario || '', v.observaciones || '',
+    ]);
+
+    for (const c of v.cobros || []) {
+      filasCobros.push([
+        fecha, v.comprobante || '', cliente?.razonSocial || '',
+        isoADateUTC(c.fecha), c.metodo || '', safeRound(c.monto || 0, 2), c.observaciones || '',
+      ]);
+    }
+  }
+
+  const col = (header: string, kind: ExportCellKind = 'text') => ({ header, kind });
+  const hojas: ExportHoja[] = [
+    {
+      nombre: 'Lineas',
+      columnas: [
+        col('Fecha', 'date'), col('Año', 'int'), col('Mes', 'int'), col('Período'),
+        col('Comprobante'), col('Estado'), col('Estado cobro'), col('Punto de venta'), col('Usuario'),
+        col('Cliente'), col('CUIT'), col('Canal'), col('Sucursal'),
+        col('Lista de precios (venta)'), col('Lista de precios (cliente actual)'), col('Condición de pago'),
+        col('Código producto'), col('Producto'), col('Familia'), col('Subfamilia'), col('Tipo'), col('Origen'),
+        col('Cantidad', 'num'), col('Unidad'), col('Kg', 'kg'), col('Precio unitario', 'money'),
+        col('Precio manual'), col('% Desc. línea', 'pct'), col('Subtotal línea', 'money'),
+        col('Desc. general prorrateado', 'money'), col('Importe neto línea', 'money'),
+      ],
+      filas: filasLineas,
+    },
+    {
+      nombre: 'Ventas',
+      columnas: [
+        col('Fecha', 'date'), col('Año', 'int'), col('Mes', 'int'), col('Período'),
+        col('Comprobante'), col('Estado'), col('Cliente'), col('Sucursal'), col('Punto de venta'),
+        col('Lista de precios (venta)'), col('Cant. líneas', 'int'), col('Kg', 'kg'),
+        col('Subtotal', 'money'), col('Desc. general', 'money'), col('Total', 'money'),
+        col('Total cobrado', 'money'), col('Saldo pendiente', 'money'), col('Estado cobro'),
+        col('Usuario'), col('Observaciones'),
+      ],
+      filas: filasVentas,
+    },
+    {
+      nombre: 'Cobros',
+      columnas: [
+        col('Fecha venta', 'date'), col('Comprobante'), col('Cliente'), col('Fecha cobro', 'date'),
+        col('Método'), col('Monto', 'money'), col('Observaciones'),
+      ],
+      filas: filasCobros,
+    },
+  ];
+  return { hojas, cantVentas: ventasRango.length };
+};
+
+const EXPORT_FORMATO_EXCEL: Record<Exclude<ExportCellKind, 'text' | 'date'>, string> = {
+  int: '0',
+  num: '#,##0.###',
+  money: '#,##0.00',
+  kg: '#,##0.000',
+  pct: '0.##',
+};
+
+const descargarBlob = (blob: Blob, fileName: string) => {
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = fileName;
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 1000);
+};
+
+const descargarExcelVentas = async (hojas: ExportHoja[], fileName: string) => {
+  // Import dinámico: la librería solo se descarga cuando alguien exporta
+  const { default: writeXlsxFile } = await import('write-excel-file/browser');
+  const sheets = hojas.map((h) => ({
+    sheet: h.nombre,
+    stickyRowsCount: 1,
+    columns: h.columnas.map((c) => ({ width: Math.min(40, Math.max(10, c.header.length + 2)) })),
+    data: [
+      h.columnas.map((c) => ({ value: c.header, fontWeight: 'bold' as const })),
+      ...h.filas.map((fila) =>
+        fila.map((val, i) => {
+          const kind = h.columnas[i].kind;
+          if (val === null || val === '') return null;
+          if (kind === 'date') return val instanceof Date ? { value: val, type: Date, format: 'dd/mm/yyyy' } : null;
+          if (kind === 'text') return { value: String(val), type: String };
+          const n = Number(val);
+          return Number.isFinite(n) ? { value: n, type: Number, format: EXPORT_FORMATO_EXCEL[kind] } : null;
+        })
+      ),
+    ],
+  }));
+  await writeXlsxFile(sheets).toFile(fileName);
+};
+
+const descargarCsvVentas = (hoja: ExportHoja, fileName: string) => {
+  const pad = (n: number) => String(n).padStart(2, '0');
+  const escapar = (s: string) => (/[;"\r\n]/.test(s) ? `"${s.replace(/"/g, '""')}"` : s);
+  const celda = (val: ExportValue, kind: ExportCellKind): string => {
+    if (val === null || val === '') return '';
+    if (val instanceof Date) return `${pad(val.getUTCDate())}/${pad(val.getUTCMonth() + 1)}/${val.getUTCFullYear()}`;
+    if (kind !== 'text' && typeof val === 'number') {
+      return String(safeRound(val, kind === 'money' ? 2 : 3)).replace('.', ',');
+    }
+    return escapar(String(val));
+  };
+  const lineas = [
+    hoja.columnas.map((c) => escapar(c.header)).join(';'),
+    ...hoja.filas.map((fila) => fila.map((val, i) => celda(val, hoja.columnas[i].kind)).join(';')),
+  ];
+  // BOM UTF-8 para que Excel en español reconozca acentos
+  const blob = new Blob(['﻿' + lineas.join('\r\n')], { type: 'text/csv;charset=utf-8' });
+  descargarBlob(blob, fileName);
+};
+
+const ExportarVentasModal = ({
+  isOpen,
+  onClose,
+  ventas,
+  clientes,
+  productos,
+  familias,
+  subfamilias,
+  listasPrecios,
+  puntosVenta,
+}: {
+  isOpen: boolean;
+  onClose: () => void;
+  ventas: Venta[];
+  clientes: Cliente[];
+  productos: Producto[];
+  familias: Familia[];
+  subfamilias: Subfamilia[];
+  listasPrecios: ListaPrecio[];
+  puntosVenta: PuntoVenta[];
+}) => {
+  const hoy = new Date();
+  const [desde, setDesde] = useState(() => safeFormat(new Date(hoy.getFullYear(), hoy.getMonth(), 1), 'yyyy-MM-dd'));
+  const [hasta, setHasta] = useState(() => safeFormat(hoy, 'yyyy-MM-dd'));
+  const [formato, setFormato] = useState<'xlsx' | 'csv'>('xlsx');
+  const [hojaCsv, setHojaCsv] = useState<ExportHojaNombre>('Lineas');
+  const [generando, setGenerando] = useState(false);
+  const [error, setError] = useState('');
+
+  const rangoValido = !!desde && !!hasta && desde <= hasta;
+  const cantVentasRango = useMemo(
+    () => (rangoValido ? (ventas || []).filter((v) => ventaEnRangoExport(v, desde, hasta)).length : 0),
+    [ventas, desde, hasta, rangoValido]
+  );
+
+  const handleExportar = async () => {
+    setError('');
+    if (!rangoValido) {
+      setError('Revisá las fechas: "Desde" debe ser anterior o igual a "Hasta".');
+      return;
+    }
+    if (cantVentasRango === 0) {
+      setError('No hay ventas en ese rango de fechas.');
+      return;
+    }
+    setGenerando(true);
+    try {
+      const { hojas } = construirExportVentas({
+        ventas, clientes, productos, familias, subfamilias, listasPrecios, puntosVenta, desde, hasta,
+      });
+      const base = `ventas_${desde}_a_${hasta}`;
+      if (formato === 'xlsx') {
+        await descargarExcelVentas(hojas, `${base}.xlsx`);
+      } else {
+        const hoja = hojas.find((h) => h.nombre === hojaCsv) || hojas[0];
+        descargarCsvVentas(hoja, `${base}.csv`);
+      }
+      onClose();
+    } catch (err) {
+      console.error('Exportar ventas:', err);
+      setError('No se pudo generar el archivo. Probá de nuevo.');
+    } finally {
+      setGenerando(false);
+    }
+  };
+
+  const labelCls = 'text-[10px] font-bold text-slate-400 uppercase tracking-widest block mb-1';
+  const inputCls = 'w-full px-3 py-2 bg-slate-50 border border-slate-200 rounded-lg text-xs font-bold uppercase tracking-widest';
+
+  return (
+    <Modal isOpen={isOpen} onClose={onClose} title="Exportar ventas" className="max-w-lg">
+      <div className="space-y-5">
+        <div className="grid grid-cols-2 gap-4">
+          <div>
+            <label className={labelCls}>Desde</label>
+            <DateInput value={desde} onChange={(iso) => setDesde(iso)} className={inputCls} />
+          </div>
+          <div>
+            <label className={labelCls}>Hasta</label>
+            <DateInput value={hasta} onChange={(iso) => setHasta(iso)} className={inputCls} />
+          </div>
+        </div>
+        <div>
+          <label className={labelCls}>Formato</label>
+          <select value={formato} onChange={(e) => setFormato(e.target.value as 'xlsx' | 'csv')} className={inputCls}>
+            <option value="xlsx">Excel (.xlsx)</option>
+            <option value="csv">CSV</option>
+          </select>
+        </div>
+        {formato === 'csv' && (
+          <div>
+            <label className={labelCls}>Hoja a exportar</label>
+            <select value={hojaCsv} onChange={(e) => setHojaCsv(e.target.value as ExportHojaNombre)} className={inputCls}>
+              <option value="Lineas">Líneas (una fila por producto)</option>
+              <option value="Ventas">Ventas (una fila por comprobante)</option>
+              <option value="Cobros">Cobros</option>
+            </select>
+          </div>
+        )}
+        <p className="text-[10px] font-bold text-slate-400 uppercase tracking-widest">
+          {rangoValido
+            ? `${cantVentasRango} venta(s) en el rango · todos los estados excepto Eliminado`
+            : 'Elegí un rango de fechas válido'}
+        </p>
+        {error && <p className="text-xs font-bold text-sleek-danger">{error}</p>}
+        <div className="flex justify-end gap-3 pt-2">
+          <button
+            type="button"
+            onClick={onClose}
+            className="px-4 py-2 text-xs font-bold uppercase tracking-widest text-slate-400 hover:text-slate-600"
+          >
+            Cancelar
+          </button>
+          <button
+            type="button"
+            onClick={handleExportar}
+            disabled={generando}
+            className="px-5 py-2 bg-sleek-accent text-white rounded-lg text-xs font-bold uppercase tracking-widest flex items-center gap-2 disabled:opacity-50"
+          >
+            <Download className="w-4 h-4" /> {generando ? 'Generando…' : 'Exportar'}
+          </button>
+        </div>
+      </div>
+    </Modal>
+  );
+};
+
 const VentasDashboardView = ({
   ventas,
   clientes,
@@ -12914,6 +13277,7 @@ const VentasDashboardView = ({
   listasPrecios,
   puntosVenta,
   familias,
+  subfamilias = [],
 }: {
   ventas: Venta[];
   clientes: Cliente[];
@@ -12921,8 +13285,10 @@ const VentasDashboardView = ({
   listasPrecios: ListaPrecio[];
   puntosVenta: PuntoVenta[];
   familias: Familia[];
+  subfamilias?: Subfamilia[];
 }) => {
   const hoy = new Date();
+  const [isExportModalOpen, setIsExportModalOpen] = useState(false);
   const [mesIdx, setMesIdx] = useState(hoy.getMonth());
   const [anio, setAnio] = useState(hoy.getFullYear());
   const [comparacion, setComparacion] = useState<'Mes anterior' | 'Mismo mes año anterior' | 'Sin comparación'>('Mes anterior');
@@ -13465,8 +13831,30 @@ const VentasDashboardView = ({
             >
               <X className="w-4 h-4" /> Limpiar filtros
             </button>
+
+            <button
+              onClick={() => setIsExportModalOpen(true)}
+              className="px-4 py-2 bg-sleek-accent text-white rounded-lg text-xs font-bold uppercase tracking-widest flex items-center gap-2 hover:opacity-90"
+              title="Exportar ventas a Excel o CSV"
+              type="button"
+            >
+              <Download className="w-4 h-4" /> Exportar ventas
+            </button>
           </div>
         </div>
+        {isExportModalOpen && (
+          <ExportarVentasModal
+            isOpen={isExportModalOpen}
+            onClose={() => setIsExportModalOpen(false)}
+            ventas={ventas}
+            clientes={clientes}
+            productos={productos}
+            familias={familias}
+            subfamilias={subfamilias}
+            listasPrecios={listasPrecios}
+            puntosVenta={puntosVenta}
+          />
+        )}
       </div>
 
       <div className="grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-5 gap-4">
@@ -14373,11 +14761,14 @@ const VentasPedidosView = ({
             comprobanteDefinitivo = generarComprobanteVenta(ventas, fechaVenta);
           }
 
+          // Lista de precios histórica: la del cliente al momento de crear la venta (solo en venta nueva)
+          const clienteVenta = clientes.find((c: any) => c.id === savedVenta.clienteId);
           ventaFinal = {
             ...savedVenta,
             id: comprobanteDefinitivo,
             comprobante: comprobanteDefinitivo,
             estado: 'En Proceso',
+            listaPrecioId: clienteVenta?.listaPrecioId || undefined,
           };
 
           setVentas((prevVentas: any[]) => {
@@ -27945,6 +28336,7 @@ export default function App() {
                 listasPrecios={listasPrecios}
                 puntosVenta={puntosVenta}
                 familias={familias}
+                subfamilias={subfamilias}
               />
             )}
             {activeModule === 'VENTAS' && activeSubSection === 'Clientes' && (
