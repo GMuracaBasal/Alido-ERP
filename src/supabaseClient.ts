@@ -1382,6 +1382,7 @@ function mapVenta(r: any, items: any[], cobros: any[]): any {
     usuario: r.usuario,
     fechaCreacion: r.fecha_creacion,
     editHistory: r.edit_history || [],
+    listaPrecioId: r.lista_precio_id || undefined,
   };
 }
 
@@ -1503,6 +1504,7 @@ export async function saveVentaRelacional(venta: any): Promise<boolean> {
         usuario: venta.usuario || null,
         fecha_creacion: venta.fechaCreacion || now,
         edit_history: venta.editHistory || [],
+        lista_precio_id: venta.listaPrecioId || null,
         updated_by: SESSION_ID,
         updated_at: now,
       }, { onConflict: 'id' });
