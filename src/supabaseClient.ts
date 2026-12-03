@@ -189,7 +189,12 @@ export async function loadTesoreria(): Promise<TesoreriaBundle> {
     const [cuentasRes, mediosRes, movsRes, saldosRes] = await Promise.all([
       supabase.from('tesoreria_cuentas').select('*').order('nombre'),
       supabase.from('tesoreria_medios_pago').select('*').order('nombre'),
-      supabase.from('tesoreria_movimientos').select('*'),
+      // Paginado (PostgREST corta en 1000 filas); mismo orden que usa el mayor en pantalla, `id` como desempate.
+      fetchAllRows('tesoreria_movimientos', [
+        { column: 'fecha', ascending: true },
+        { column: 'created_at', ascending: true },
+        { column: 'id', ascending: true },
+      ]),
       supabase.from('tesoreria_saldos').select('*'),
     ]);
 
@@ -206,7 +211,7 @@ export async function loadTesoreria(): Promise<TesoreriaBundle> {
     return {
       cuentas: (cuentasRes.data || []).map(mapCuenta),
       medios: (mediosRes.data || []).map(mapMedio),
-      movimientos: (movsRes.data || []).map(mapMovimiento),
+      movimientos: dedupeById(movsRes.data || []).map(mapMovimiento),
       saldos,
     };
   } catch (err) {
@@ -947,9 +952,16 @@ function mapPagoProveedor(r: any): PagoProveedorRow {
 
 export async function loadEgresos(): Promise<{ data: EgresoRow[]; ok: boolean }> {
   try {
+    // Paginado (PostgREST corta en 1000 filas). `id` como desempate para que las páginas no repitan ni salteen filas.
     const [egresosRes, itemsRes] = await Promise.all([
-      supabase.from('egresos').select('*').order('fecha', { ascending: false }),
-      supabase.from('egreso_items').select('*').order('orden', { ascending: true }),
+      fetchAllRows('egresos', [
+        { column: 'fecha', ascending: false },
+        { column: 'id', ascending: false },
+      ]),
+      fetchAllRows('egreso_items', [
+        { column: 'orden', ascending: true },
+        { column: 'id', ascending: true },
+      ]),
     ]);
 
     if (egresosRes.error || itemsRes.error) {
@@ -958,13 +970,13 @@ export async function loadEgresos(): Promise<{ data: EgresoRow[]; ok: boolean }>
     }
 
     const itemsByEgreso: Record<string, EgresoItemRow[]> = {};
-    for (const [idx, item] of (itemsRes.data || []).entries()) {
+    for (const [idx, item] of dedupeById(itemsRes.data || []).entries()) {
       const eId = item.egreso_id;
       if (!itemsByEgreso[eId]) itemsByEgreso[eId] = [];
       itemsByEgreso[eId].push(mapEgresoItem(item, idx));
     }
 
-    const data = (egresosRes.data || []).map((r) => mapEgreso(r, itemsByEgreso[r.id] || []));
+    const data = dedupeById(egresosRes.data || []).map((r) => mapEgreso(r, itemsByEgreso[r.id] || []));
     return { data, ok: true }; // Lectura exitosa (aunque data esté vacía, es válido)
   } catch (err) {
     console.error('loadEgresos exception:', err);
@@ -974,16 +986,17 @@ export async function loadEgresos(): Promise<{ data: EgresoRow[]; ok: boolean }>
 
 export async function loadPagosProveedores(): Promise<{ data: PagoProveedorRow[]; ok: boolean }> {
   try {
-    const { data, error } = await supabase
-      .from('pagos_proveedores')
-      .select('*')
-      .order('fecha', { ascending: false });
+    // Paginado (PostgREST corta en 1000 filas), con `id` como desempate.
+    const { data, error } = await fetchAllRows('pagos_proveedores', [
+      { column: 'fecha', ascending: false },
+      { column: 'id', ascending: false },
+    ]);
 
     if (error) {
       console.error('loadPagosProveedores error:', error);
       return { data: [], ok: false };
     }
-    return { data: (data || []).map(mapPagoProveedor), ok: true };
+    return { data: dedupeById(data || []).map(mapPagoProveedor), ok: true };
   } catch (err) {
     console.error('loadPagosProveedores exception:', err);
     return { data: [], ok: false };
@@ -1028,9 +1041,30 @@ export async function saveEgresoRelacional(egreso: EgresoRow): Promise<boolean> 
       return false;
     }
 
-    // 2. Eliminar items viejos y reinsertar los actuales
-    // (estrategia simple: delete + insert, segura para colecciones pequeñas)
-    await supabase.from('egreso_items').delete().eq('egreso_id', egreso.id);
+    // 2. SALVAGUARDA (igual que saveVentaRelacional): si el egreso llega SIN items
+    // y en la base tiene items, NO borrarlos (evita perder líneas por un array vacío / carrera).
+    if (!egreso.items || egreso.items.length === 0) {
+      const { count, error: cntErr } = await supabase
+        .from('egreso_items')
+        .select('id', { count: 'exact', head: true })
+        .eq('egreso_id', egreso.id);
+      if (cntErr) {
+        console.error('saveEgresoRelacional - no se pudo verificar items existentes:', cntErr);
+        return false;
+      }
+      if ((count ?? 0) > 0) {
+        console.warn(`⚠️ saveEgresoRelacional: el egreso ${egreso.id} llegó sin items pero en la base tiene ${count}. NO se borran los items (protección).`);
+        return true; // la cabecera ya se guardó arriba
+      }
+    }
+
+    // 3. Eliminar items viejos y reinsertar los actuales.
+    // Si el borrado falla, cortar: insertar igual duplicaría las líneas.
+    const { error: dErr } = await supabase.from('egreso_items').delete().eq('egreso_id', egreso.id);
+    if (dErr) {
+      console.error('saveEgresoRelacional - error borrando items viejos:', dErr);
+      return false;
+    }
 
     if (egreso.items && egreso.items.length > 0) {
       const rows = egreso.items.map((item, idx) => ({
@@ -1406,6 +1440,20 @@ async function fetchAllRows(
     from += pageSize;
   }
   return { data: all, error: null };
+}
+
+// Si entre página y página otro usuario inserta una fila, la paginación puede traer
+// la misma fila dos veces: nos quedamos con la primera aparición (mantiene el orden).
+function dedupeById<T extends { id?: any }>(rows: T[]): T[] {
+  const seen = new Set<string>();
+  const out: T[] = [];
+  for (const r of rows) {
+    const k = String(r.id);
+    if (seen.has(k)) continue;
+    seen.add(k);
+    out.push(r);
+  }
+  return out;
 }
 
 // Devuelve { data, ok } — ok:false SOLO si la lectura falló (patrón anti-pérdida de datos)
